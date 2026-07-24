@@ -17,7 +17,7 @@ from pipecat.pipeline.worker import PipelineWorker
 from pipecat.processors.aggregators.llm_context import LLMContext
 
 from examples.omni_assistant.nvidia_omni_multimodal_service import (
-    NvidiaOmniMultimodalService,
+    NvidiaOmniLLMService,
     NvidiaOmniSettings,
     NvidiaOmniTurnResult,
 )
@@ -103,7 +103,7 @@ class _RepeatGuard:
         self.emitted = False
 
 
-class SubagentsSpeakerOmniService(NvidiaOmniMultimodalService):
+class SubagentsSpeakerOmniService(NvidiaOmniLLMService):
     """Speaker Omni wrapper that turns each strict-JSON turn into one owned action.
 
     Parses the per-turn action envelope, gates malformed output out of TTS, runs one

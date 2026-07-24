@@ -3,7 +3,10 @@
 
 """Nemotron Omni multimodal-input, text-output LLM service.
 
-Designed to be upstream-compatible with Pipecat's :class:`LLMService`
+Built on Pipecat's OpenAI-compatible :class:`OpenAILLMService` so it shares the
+same AsyncOpenAI client, settings, adapter-based context conversion, and
+out-of-band ``run_inference`` path, while adding a segmented audio-input turn
+loop for Nemotron Omni. It follows the standard Pipecat ``LLMService``
 contract:
 
 * accepts text, audio, image, and video inputs as OpenAI-compatible
@@ -33,11 +36,14 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+import httpx
 from loguru import logger
-from openai import AsyncOpenAI
+from openai import AsyncOpenAI, DefaultAsyncHttpxClient
 from pipecat.frames.frames import (
     BotStartedSpeakingFrame,
     BotStoppedSpeakingFrame,
+    CancelFrame,
+    EndFrame,
     ErrorFrame,
     Frame,
     InputAudioRawFrame,
@@ -59,7 +65,9 @@ from pipecat.metrics.metrics import LLMTokenUsage
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.llm_service import LLMService
-from pipecat.services.settings import NOT_GIVEN, LLMSettings, _NotGiven
+from pipecat.services.openai.base_llm import OpenAILLMSettings
+from pipecat.services.openai.llm import OpenAILLMService
+from pipecat.services.settings import NOT_GIVEN, _NotGiven, assert_given
 from pipecat.utils.time import time_now_iso8601
 
 InputModality = Literal["text", "audio", "image", "video"]
@@ -67,22 +75,16 @@ OutputModality = Literal["text"]
 OpenAIContentPart = dict[str, Any]
 OpenAIMessage = dict[str, Any]
 
-DEFAULT_AUDIO_RESPONSE_INSTRUCTION = (
-    "Listen to the user's speech in the attached audio and answer them helpfully in plain "
-    "speech-ready text. Do not use markdown, bullets, asterisks, or visual formatting symbols."
-)
+DEFAULT_AUDIO_RESPONSE_INSTRUCTION = "Listen to the user's speech in the attached audio and answer them."
 
 JSON_AUDIO_RESPONSE_INSTRUCTION = (
     "Listen to the user's speech in the attached audio. First, transcribe what they said exactly. "
-    "Then answer them helpfully in plain speech-ready text. Return strict JSON with exactly "
-    "these fields: "
+    "Then answer them. Return strict JSON with exactly these fields: "
     '{"transcript": "...", "response": "..."}'
 )
 
 DEFAULT_MULTIMODAL_RESPONSE_INSTRUCTION = (
-    "Answer the user's latest request using the provided context and any attached media. "
-    "Return plain text suitable for speech. Do not use markdown, bullets, asterisks, or visual "
-    "formatting symbols."
+    "Answer the user's latest request using the provided context and any attached media."
 )
 
 DEFAULT_INPUT_MODALITIES: tuple[InputModality, ...] = ("text", "audio", "image", "video")
@@ -90,8 +92,12 @@ SUPPORTED_INPUT_MODALITIES: set[str] = set(DEFAULT_INPUT_MODALITIES)
 
 
 @dataclass
-class NvidiaOmniSettings(LLMSettings):
-    """Runtime settings for ``NvidiaOmniMultimodalService``.
+class NvidiaOmniSettings(OpenAILLMSettings):
+    """Runtime settings for ``NvidiaOmniLLMService``.
+
+    Extends :class:`OpenAILLMSettings` so all standard OpenAI-compatible
+    sampling fields are inherited, and adds Omni-specific multimodal input and
+    audio-turn controls.
 
     ``output_modality`` is intentionally text-only for cascaded pipelines: the
     service replaces ASR+LLM, while a normal downstream TTS service speaks the
@@ -129,15 +135,20 @@ class NvidiaOmniInferenceResult:
     finish_reason: str = ""
 
 
-class NvidiaOmniMultimodalService(LLMService):
+class NvidiaOmniLLMService(OpenAILLMService):
     """Nemotron Omni multimodal-input, text-output LLM service.
 
     Typical cascaded pipeline:
 
-    ``transport.input() -> VAD/UserTurnProcessor -> NvidiaOmniMultimodalService
+    ``transport.input() -> VAD/UserTurnProcessor -> NvidiaOmniLLMService
     -> TTS -> transport.output() -> LLMAssistantAggregator``
 
-    By default, the assistant response is plain model text.  If callers opt into
+    Extends :class:`OpenAILLMService` to reuse the AsyncOpenAI client (with
+    connection pooling), settings, adapter-based context conversion, and the
+    out-of-band ``run_inference`` path, while buffering user audio and driving
+    its own segmented multimodal turns on VAD boundaries.
+
+    By default, the assistant response is plain model text. If callers opt into
     ``emit_transcriptions=True``, the service can also parse and emit a
     ``TranscriptionFrame`` from the same Omni response.
     """
@@ -181,6 +192,7 @@ class NvidiaOmniMultimodalService(LLMService):
             seed=None,
             filter_incomplete_user_turns=False,
             user_turn_completion_config=None,
+            extra=dict(extra or {}),
             stream=True,
             response_format=None,
             input_modalities=DEFAULT_INPUT_MODALITIES,
@@ -199,15 +211,18 @@ class NvidiaOmniMultimodalService(LLMService):
             default_settings.apply_update(settings)
         self._validate_settings(default_settings)
 
-        super().__init__(settings=default_settings, **kwargs)
-        self._client = AsyncOpenAI(
-            base_url=base_url,
-            api_key=api_key or "not-needed",
-            timeout=request_timeout_secs,
-        )
+        self._request_timeout_secs = request_timeout_secs
         self._base_url = base_url
+        super().__init__(api_key=api_key, base_url=base_url, settings=default_settings, **kwargs)
+
+        if "api.nvidia.com" in base_url and not api_key:
+            logger.warning(
+                "NvidiaOmniLLMService: Using the cloud endpoint but no API key was provided. "
+                "An API key is required for the cloud endpoint. "
+                "Set base_url to your local Omni endpoint for local deployments."
+            )
+
         self._context = context
-        self._extra = dict(extra or {})
 
         self._audio_buffer: list[bytes] = []
         self._pre_speech_buffer: list[bytes] = []
@@ -220,9 +235,43 @@ class NvidiaOmniMultimodalService(LLMService):
         self._pending_request_is_audio = False
         self._last_user_eou_at: float | None = None
 
-    def can_generate_metrics(self) -> bool:
-        """Return whether Pipecat metrics can be emitted."""
-        return True
+    def create_client(
+        self,
+        api_key=None,
+        base_url=None,
+        organization=None,
+        project=None,
+        default_headers=None,
+        **kwargs,
+    ):
+        """Create the AsyncOpenAI client with connection pooling and Omni timeout.
+
+        Mirrors :meth:`BaseOpenAILLMService.create_client` but applies the
+        ``request_timeout_secs`` timeout and accepts an empty API key for local
+        Omni deployments.
+
+        Args:
+            api_key: NVIDIA API key. Empty is accepted for local deployments.
+            base_url: OpenAI-compatible endpoint base URL.
+            organization: OpenAI organization ID.
+            project: OpenAI project ID.
+            default_headers: Additional HTTP headers.
+            **kwargs: Additional client configuration arguments (ignored).
+
+        Returns:
+            Configured AsyncOpenAI client instance.
+        """
+        return AsyncOpenAI(
+            api_key=api_key or "not-needed",
+            base_url=base_url,
+            timeout=self._request_timeout_secs,
+            organization=organization,
+            project=project,
+            http_client=DefaultAsyncHttpxClient(
+                limits=httpx.Limits(max_keepalive_connections=100, max_connections=1000, keepalive_expiry=None)
+            ),
+            default_headers=default_headers,
+        )
 
     async def start(self, frame: StartFrame) -> None:
         """Start the service and reset per-session buffers."""
@@ -235,33 +284,15 @@ class NvidiaOmniMultimodalService(LLMService):
         self._pending_request_is_audio = False
         self._last_user_eou_at = None
 
-    async def stop(self, frame) -> None:
+    async def stop(self, frame: EndFrame) -> None:
         """Stop the service and cancel an in-flight Omni request."""
         await self._cancel_pending_request()
         await super().stop(frame)
 
-    async def cancel(self, frame) -> None:
+    async def cancel(self, frame: CancelFrame) -> None:
         """Cancel the service and any in-flight Omni request."""
         await self._cancel_pending_request()
         await super().cancel(frame)
-
-    async def run_inference(
-        self,
-        context: LLMContext,
-        max_tokens: int | None = None,
-        system_instruction: str | None = None,
-    ) -> str | None:
-        """Run a text-only, out-of-pipeline inference."""
-        messages = self._messages_from_context(context)
-        if system_instruction:
-            messages.insert(0, {"role": "system", "content": system_instruction})
-        request_kwargs = self._build_request_kwargs(messages=messages, has_audio=False)
-        if max_tokens is not None:
-            request_kwargs["max_tokens"] = max_tokens
-        request_kwargs["stream"] = False
-        completion = await self._client.chat.completions.create(**request_kwargs)
-        message = completion.choices[0].message if completion.choices else None
-        return _extract_text_content(getattr(message, "content", ""))
 
     async def run_multimodal_inference(
         self,
@@ -279,7 +310,7 @@ class NvidiaOmniMultimodalService(LLMService):
         This is useful for worker-style agents that need Omni multimodal input
         support without inserting the service into a Pipecat pipeline.
         """
-        request_kwargs = self._build_request_kwargs(messages=self._messages_from_context(context), has_audio=False)
+        request_kwargs = self._build_request_kwargs(messages=self._context_messages(context), has_audio=False)
         if max_tokens is not None:
             request_kwargs["max_tokens"] = max_tokens
         if reasoning_budget is not None:
@@ -328,7 +359,7 @@ class NvidiaOmniMultimodalService(LLMService):
 
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
         """Process pipeline frames for multimodal Omni turns."""
-        await super().process_frame(frame, direction)
+        await LLMService.process_frame(self, frame, direction)
 
         if isinstance(frame, InterruptionFrame):
             await self.stop_all_metrics()
@@ -505,7 +536,7 @@ class NvidiaOmniMultimodalService(LLMService):
         metrics_start_time: float | None,
     ) -> None:
         has_audio = bool(audio_payload)
-        messages = self._messages_from_context(context)
+        messages = self._context_messages(context)
         current_parts = list(content_parts)
         if has_audio:
             current_parts.append(audio_message_part(audio_payload, self._sample_rate, self._channels))
@@ -540,7 +571,7 @@ class NvidiaOmniMultimodalService(LLMService):
             request_kwargs["top_p"] = self._settings.top_p
         if self._expects_structured_audio_response(has_audio) and self._settings.response_format:
             request_kwargs["response_format"] = self._settings.response_format
-        request_kwargs.update(self._extra)
+        request_kwargs.update(self._settings.extra or {})
         return request_kwargs
 
     def _audio_response_instruction(self) -> str:
@@ -781,36 +812,22 @@ class NvidiaOmniMultimodalService(LLMService):
         """Inspect a parsed response and optionally replace it before final emission."""
         return None
 
-    def _messages_from_context(self, context: LLMContext | None) -> list[OpenAIMessage]:
+    def _context_messages(self, context: LLMContext | None) -> list[OpenAIMessage]:
+        """Convert context messages to OpenAI-compatible messages via the LLM adapter.
+
+        Reuses :class:`OpenAILLMAdapter` (through ``get_llm_adapter``) so context
+        conversion stays consistent with the rest of Pipecat's OpenAI services.
+        The returned list is a fresh copy; the Omni turn loop appends a transient
+        audio/multimodal user message to it without mutating the shared context.
+        """
         if context is None:
             return []
-        messages: list[OpenAIMessage] = []
-        for message in context.get_messages():
-            converted = self._normalize_context_message(message)
-            if converted is not None:
-                messages.append(converted)
-        return messages
-
-    def _normalize_context_message(self, message: Any) -> OpenAIMessage | None:
-        if not isinstance(message, Mapping):
-            return None
-        role = message.get("role")
-        if role not in {"system", "user", "assistant", "tool"}:
-            return None
-        content = message.get("content")
-        if isinstance(content, str):
-            return {"role": role, "content": content}
-        if isinstance(content, Sequence) and not isinstance(content, (str, bytes, bytearray)):
-            parts = [part for part in content if self._content_part_allowed(part)]
-            if parts:
-                return {"role": role, "content": parts}
-        return None
-
-    def _content_part_allowed(self, part: Any) -> bool:
-        if not isinstance(part, Mapping):
-            return False
-        modality = _content_part_modality(part)
-        return modality is not None and self._modality_enabled(modality)
+        params = self.get_llm_adapter().get_llm_invocation_params(
+            context,
+            system_instruction=assert_given(self._settings.system_instruction),
+            convert_developer_to_user=not self.supports_developer_role,
+        )
+        return list(params["messages"])
 
     def _append_pre_speech_audio(self, frame: InputAudioRawFrame) -> None:
         self._pre_speech_buffer.append(frame.audio)
@@ -838,11 +855,7 @@ class NvidiaOmniMultimodalService(LLMService):
         if unknown:
             raise ValueError(f"Unsupported NvidiaOmni input modalities: {unknown}")
         if settings.output_modality != "text":
-            raise ValueError("NvidiaOmniMultimodalService currently supports output_modality='text' only")
-
-
-# Short alias used by pipelines that prefer ``NvidiaOmniService``.
-NvidiaOmniService = NvidiaOmniMultimodalService
+            raise ValueError("NvidiaOmniLLMService currently supports output_modality='text' only")
 
 
 def text_message_part(text: str) -> OpenAIContentPart:
@@ -921,19 +934,6 @@ def encode_image_frame(frame: InputImageRawFrame, *, mime_type: str = "image/jpe
                 image = image.convert("RGB")
             image.save(buffer, format="JPEG")
         return buffer.getvalue()
-
-
-def _content_part_modality(part: Mapping[str, Any]) -> InputModality | None:
-    part_type = str(part.get("type") or "")
-    if part_type == "text":
-        return "text"
-    if part_type == "audio_url":
-        return "audio"
-    if part_type == "image_url":
-        return "image"
-    if part_type == "video_url":
-        return "video"
-    return None
 
 
 def _extract_text_content(raw: Any) -> str:

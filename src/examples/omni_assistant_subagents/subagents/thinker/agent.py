@@ -26,7 +26,7 @@ from pipecat.processors.frameworks.rtvi.frames import RTVIServerMessageFrame
 from pipecat.workers.base_worker import BaseWorker
 
 from examples.omni_assistant.nvidia_omni_multimodal_service import (
-    NvidiaOmniService,
+    NvidiaOmniLLMService,
     NvidiaOmniSettings,
     text_message_part,
 )
@@ -81,7 +81,7 @@ class ThinkerWorker(BaseWorker):
             "enable_thinking": True,
         }
         omni_extra["extra_body"] = extra_body
-        self._omni = NvidiaOmniService(
+        self._omni = NvidiaOmniLLMService(
             api_key=api_key,
             base_url=base_url,
             extra=omni_extra,

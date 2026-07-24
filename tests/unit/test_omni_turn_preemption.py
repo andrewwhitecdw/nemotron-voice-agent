@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, patch
 
 from pipecat.frames.frames import LLMFullResponseEndFrame, LLMFullResponseStartFrame, LLMTextFrame
 
-from examples.omni_assistant.nvidia_omni_multimodal_service import NvidiaOmniMultimodalService
+from examples.omni_assistant.nvidia_omni_multimodal_service import NvidiaOmniLLMService
 
 
 class _FakeTurn:
@@ -25,7 +25,7 @@ class _FakeTurn:
 
 class OmniTurnPreemptionTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
-        self.service = NvidiaOmniMultimodalService(api_key="not-needed", base_url="http://localhost:8000/v1")
+        self.service = NvidiaOmniLLMService(api_key="not-needed", base_url="http://localhost:8000/v1")
 
         # Run turns as plain asyncio tasks and bypass the pipecat task-manager /
         # metrics machinery, which would otherwise require a full pipeline setup.

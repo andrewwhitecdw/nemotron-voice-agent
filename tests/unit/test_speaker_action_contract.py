@@ -427,7 +427,7 @@ class DispatchRegressionTests(unittest.IsolatedAsyncioTestCase):
 class ThinkerBudgetTests(unittest.IsolatedAsyncioTestCase):
     def test_constructor_uses_total_generation_ceiling(self) -> None:
         with (
-            patch("examples.omni_assistant_subagents.subagents.thinker.agent.NvidiaOmniService") as omni_service,
+            patch("examples.omni_assistant_subagents.subagents.thinker.agent.NvidiaOmniLLMService") as omni_service,
             patch("examples.omni_assistant_subagents.subagents.thinker.agent.parse_env_float", return_value=0.6),
             patch("examples.omni_assistant_subagents.subagents.thinker.agent.parse_env_int", return_value=16384),
         ):
