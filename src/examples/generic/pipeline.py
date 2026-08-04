@@ -65,7 +65,6 @@ async def bot(runner_args: RunnerArguments) -> None:
         body.get("prompt_content", ""),
         body.get("prompt_key", ""),
     )
-    logger.info(f"Starting generic cascaded pipeline (prompt={prompt_key}, tools={list(TOOL_HANDLERS)})")
     default_llm = load_service_entry("llm", "")
     default_tts = load_service_entry("tts", "")
     default_asr = load_service_entry("asr", "")
@@ -120,6 +119,7 @@ async def bot(runner_args: RunnerArguments) -> None:
 
     tools_available = resolve_tools_available(__file__, prompt_key)
     tools_schema, registered_tools = build_tools_schema(__file__, tools_available)
+    logger.info(f"Starting generic cascaded pipeline (prompt={prompt_key}, tools={tools_available})")
     tools_enabled = tools_schema is not None
 
     if tools_enabled:
