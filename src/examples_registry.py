@@ -499,7 +499,7 @@ def find(value: str = "") -> EnrichedExample:
     if _SELECTION.locked:
         return _lookup_by_key(_SELECTION.default_key)
 
-    cleaned = (value or "").strip().lower()
+    cleaned = (value or "").strip()
     if cleaned and cleaned in _SELECTION.example_keys:
         return _lookup_by_key(cleaned)
     return _lookup_by_key(_SELECTION.default_key)
