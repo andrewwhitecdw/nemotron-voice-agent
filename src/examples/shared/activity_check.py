@@ -252,6 +252,9 @@ class ActivityCheckProcessor(FrameProcessor):
         except Exception:
             with contextlib.suppress(ValueError):
                 self._pending_warning_response_stages.remove(stage)
+            self._cancel_warning_completion_timer()
+            self._stage = 0
+            self._disconnect_after_speech = False
             logger.exception("Activity check warning generation failed: stage={}", stage)
 
     async def _wait_for_warning_completion(self, stage: int) -> None:
